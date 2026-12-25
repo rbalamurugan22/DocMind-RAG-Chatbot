@@ -6,3 +6,6 @@ chroma_db/*
 !chroma_db/.gitkeep
 uploads/*
 !uploads/.gitkeep
+# User accounts database (with its -wal and -shm files) and local backups
+docmind.db*
+backups/

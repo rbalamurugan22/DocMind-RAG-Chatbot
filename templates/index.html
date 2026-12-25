@@ -27,7 +27,7 @@
       <span class="eyebrow">Knowledge base</span>
     </div>
 
-    <div class="dropzone" id="dropzone">
+    <div class="dropzone" id="dropzone" data-max-mb="{{ max_upload_mb }}">
       <input type="file" id="file-input" accept="application/pdf" multiple hidden>
       <div class="dropzone-inner">
         <i class="ti-upload" aria-hidden="true">&#8593;</i>
@@ -53,6 +53,8 @@
         <p>Upload a PDF on the left, then ask a question about it here.</p>
       </div>
     </div>
+
+    <p class="config-error" id="config-error" role="alert"></p>
 
     <form id="chat-form" class="chat-input-row">
       <input type="text" id="question-input" placeholder="Ask something from your documents..." autocomplete="off">
