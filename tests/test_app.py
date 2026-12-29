@@ -186,9 +186,14 @@ class Tests(ServerCase):
 
     # ---- documents ----
     def test_20_privacy_notice(self):
-        for page in (Client().http.get(URL + "/signup").text, alice.http.get(URL + "/").text):
-            self.assertIn("Your account, PDFs and chats are stored in the cloud on Supabase.", page)
-            self.assertIn("Questions and matching PDF text are sent to Google Gemini.", page)
+        signup, main = Client().http.get(URL + "/signup").text, alice.http.get(URL + "/").text
+        self.assertIn('id="upload-status"', main)  # really the main page, not the login page
+        for text in ("Your account, PDFs and chats are stored in the cloud on Supabase.",
+                     "Questions and matching PDF text are sent to Google Gemini.",
+                     "Do not upload confidential files."):
+            self.assertIn(text, signup)
+            self.assertNotIn(text, main)
+        self.assertIn("Up to 10 MB per upload and 200 pages per PDF.", main)
 
     def test_21_upload_answer_page(self):
         self.assertIn("No documents", alice.ask("anything?").json()["answer"])
