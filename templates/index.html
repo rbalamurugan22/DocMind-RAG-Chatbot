@@ -1,25 +1,10 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>DocMind — Ask your documents</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-</head>
-<body>
-
-<header class="top">
-  <div class="wrap top-inner">
-    <div class="brand">
-      <span class="brand-mark">◆</span>
-      <span class="brand-name">Doc<span class="brand-accent">Mind</span></span>
-    </div>
-    <p class="brand-tag">Upload your documents. Every answer is traced back to a page.</p>
-  </div>
-</header>
-
+{% extends "base.html" %}
+{% import "macros.html" as ui with context %}
+{% block title %}DocMind — Ask your documents{% endblock %}
+{% block account_links %}
+{% if user.role == "admin" %}<a href="{{ url_for('admin') }}">Admin</a>{% endif %}
+{% endblock %}
+{% block content %}
 <main class="wrap layout">
 
   <aside class="panel sidebar">
@@ -35,6 +20,7 @@
       </div>
     </div>
     <p class="upload-status" id="upload-status"></p>
+    {{ ui.privacy() }}
 
     <div class="doc-list-wrap">
       <span class="doc-list-label">Indexed documents</span>
@@ -47,19 +33,38 @@
   </aside>
 
   <section class="panel chat-panel">
-    <div class="chat-window" id="chat-window">
-      <div class="chat-empty" id="chat-empty">
-        <div class="chat-empty-glyph">?</div>
-        <p>Upload a PDF on the left, then ask a question about it here.</p>
-      </div>
+    <div class="chat-bar">
+      <button type="button" class="btn-small chat-menu-btn" id="chat-menu-btn" aria-label="Chat list" aria-expanded="false" aria-controls="chat-list-panel">&#9776;</button>
+      <span class="chat-title" id="chat-title">New chat</span>
+      <button type="button" class="btn-new-chat" id="new-chat-btn">+ New chat</button>
     </div>
 
-    <p class="config-error" id="config-error" role="alert"></p>
+    <div class="chat-body">
+      <nav class="chat-list-panel" id="chat-list-panel" aria-label="Your chats">
+        <span class="doc-list-label">Your chats</span>
+        <ul class="chat-list" id="chat-list"></ul>
+        <p class="chat-list-note" id="chat-list-note"></p>
+        <button type="button" class="btn-small" id="more-chats-btn" hidden>Show more chats</button>
+        <button type="button" class="btn-ghost" id="delete-chats-btn" hidden>Delete all chats</button>
+      </nav>
+      <div class="chat-backdrop" id="chat-backdrop"></div>
 
-    <form id="chat-form" class="chat-input-row">
-      <input type="text" id="question-input" placeholder="Ask something from your documents..." autocomplete="off">
-      <button type="submit" id="send-btn" class="btn-send">Ask</button>
-    </form>
+      <div class="chat-main">
+        <div class="chat-window" id="chat-window">
+          <div class="chat-empty" id="chat-empty">
+            <div class="chat-empty-glyph">?</div>
+            <p>Upload a PDF on the left, then ask a question about it here.</p>
+          </div>
+        </div>
+
+        <p class="config-error" id="config-error" role="alert"></p>
+
+        <form id="chat-form" class="chat-input-row">
+          <input type="text" id="question-input" placeholder="Ask something from your documents..." autocomplete="off">
+          <button type="submit" id="send-btn" class="btn-send">Ask</button>
+        </form>
+      </div>
+    </div>
   </section>
 
 </main>
@@ -69,5 +74,4 @@
 </footer>
 
 <script src="{{ url_for('static', filename='script.js') }}"></script>
-</body>
-</html>
+{% endblock %}

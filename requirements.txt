@@ -1,4 +1,7 @@
 Flask>=3.0,<4
+waitress>=3.0,<4
+# Time zones for the daily limits (Windows has none built in)
+tzdata
 python-dotenv>=1.0,<2
 # The crypto extra is needed to open AES-encrypted PDFs
 pypdf[crypto]>=7.4,<8

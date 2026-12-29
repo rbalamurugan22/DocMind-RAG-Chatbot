@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% import "macros.html" as ui with context %}
+{% block title %}DocMind — Admin{% endblock %}
+{% block account_links %}<a href="{{ url_for('index') }}">Chat</a>{% endblock %}
+
+{% macro action(u, name, label, danger=false) %}
+<form method="post" action="{{ url_for('admin_action', user_id=u.id, action=name) }}"
+  {%- if name == "delete" %} data-confirm="Delete {{ u.username }} and all their data? This cannot be undone."{% endif %}
+  {%- if name == "reset-password" %} data-confirm="Reset the password of {{ u.username }}? They are logged out now."{% endif %}>
+  {{ ui.csrf() }}
+  {% if name == "delete" %}<input type="hidden" name="confirm" value="">{% endif %}
+  <button type="submit" class="btn-small{{ ' danger' if danger }}">{{ label }}</button>
+</form>
+{% endmacro %}
+
+{% block content %}
+<main class="wrap admin">
+  <section class="panel">
+    <div class="panel-head admin-head">
+      <span class="eyebrow">Users</span>
+      <span class="admin-total">Whole app today: {{ app_usage.used }}/{{ app_usage.limit }} questions</span>
+    </div>
+    {{ ui.flashes() }}
+    {% if temp_password %}
+    <p class="notice">Temporary password for <strong>{{ temp_username }}</strong>:
+      <code class="temp-password">{{ temp_password }}</code><br>
+      It is shown only once. The user must change it at the next login.</p>
+    {% endif %}
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>User</th><th>Status</th><th>Questions today</th><th>PDFs</th><th>Daily limit</th><th>Actions</th></tr></thead>
+      <tbody>
+      {% for u in users %}
+      <tr>
+        <td><strong>{{ u.name }}</strong><br><span class="mono">{{ u.username }}{{ " (admin)" if u.role == "admin" }}</span></td>
+        <td><span class="status status-{{ u.status }}">{{ u.status }}</span></td>
+        <td class="mono">{{ u.used }}/{{ u.limit }}</td>
+        <td class="mono">{{ u.pdfs }}/{{ max_pdfs }}</td>
+        <td>
+          <form method="post" action="{{ url_for('admin_action', user_id=u.id, action='limit') }}">
+            {{ ui.csrf() }}
+            <input class="limit-input" name="limit" type="number" min="0" max="100000" aria-label="Daily limit of {{ u.username }}"
+              value="{{ u.daily_limit if u.daily_limit is not none }}" placeholder="{{ default_limit }}">
+            <button type="submit" class="btn-small">Save</button>
+          </form>
+        </td>
+        <td class="actions">
+          {% if u.status in ("pending", "rejected") %}{{ action(u, "approve", "Approve") }}{% endif %}
+          {% if u.status == "pending" %}{{ action(u, "reject", "Reject") }}{% endif %}
+          {% if u.status == "approved" %}{{ action(u, "block", "Block") }}{% endif %}
+          {% if u.status == "blocked" %}{{ action(u, "unblock", "Unblock") }}{% endif %}
+          {% if u.id == user.id %}<a class="btn-small" href="{{ url_for('change_password') }}">Change password</a>
+          {% else %}{{ action(u, "reset-password", "Reset password") }}{% endif %}
+          {{ action(u, "delete", "Delete", danger=true) }}
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+    <p class="admin-hint">Leave a daily limit empty to use the default ({{ default_limit }}).</p>
+  </section>
+</main>
+<script src="{{ url_for('static', filename='admin.js') }}"></script>
+{% endblock %}

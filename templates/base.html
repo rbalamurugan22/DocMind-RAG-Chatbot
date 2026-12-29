@@ -1,0 +1,40 @@
+{% import "macros.html" as ui with context %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="csrf-token" content="{{ csrf_token() }}">
+<title>{% block title %}DocMind{% endblock %}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap top-inner">
+    <div>
+      <div class="brand">
+        <span class="brand-mark">◆</span>
+        <span class="brand-name">Doc<span class="brand-accent">Mind</span></span>
+      </div>
+      <p class="brand-tag">Upload your documents. Every answer is traced back to a page.</p>
+    </div>
+    {% if user %}
+    <div class="account">
+      <span class="account-name" title="{{ user.name }}">{{ user.name }}</span>
+      <span class="usage{{ ' usage-low' if usage.limit - usage.used <= 10 }}" id="usage">Daily usage: {{ usage.used }} / {{ usage.limit }}</span>
+      {% block account_links %}{% endblock %}
+      <form method="post" action="{{ url_for('logout') }}">
+        {{ ui.csrf() }}
+        <button type="submit" class="link-btn">Logout</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+</header>
+
+{% block content %}{% endblock %}
+</body>
+</html>

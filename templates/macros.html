@@ -1,0 +1,18 @@
+{% macro flashes(error=None) %}
+{% for category, message in get_flashed_messages(with_categories=true) %}
+<p class="notice{{ ' notice-error' if category == 'error' }}" role="status">{{ message }}</p>
+{% endfor %}
+{% if error %}<p class="notice notice-error" role="alert">{{ error }}</p>{% endif %}
+{% endmacro %}
+
+{% macro csrf() %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endmacro %}
+
+{% macro privacy() %}
+<p class="privacy">
+{%- if provider == "Gemini" -%}
+Questions and matching PDF text are sent to Google Gemini. On the free plan Google may use them to improve its products. Do not upload confidential files.
+{%- else -%}
+Questions and matching PDF text are sent to {{ provider }}. Do not upload confidential files.
+{%- endif -%}
+</p>
+{% endmacro %}

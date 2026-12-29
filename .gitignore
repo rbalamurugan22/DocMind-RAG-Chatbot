@@ -9,3 +9,5 @@ uploads/*
 # User accounts database (with its -wal and -shm files) and local backups
 docmind.db*
 backups/
+# Users' original PDFs
+pdf_files/

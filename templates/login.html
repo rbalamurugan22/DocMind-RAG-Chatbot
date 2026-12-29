@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% import "macros.html" as ui with context %}
+{% block title %}DocMind — Log in{% endblock %}
+{% block content %}
+<main class="wrap auth">
+  <form class="panel auth-form" method="post">
+    <span class="eyebrow">Log in</span>
+    {{ ui.flashes(error) }}
+    {{ ui.csrf() }}
+    <label>Username <input name="username" value="{{ form.username }}" autocomplete="username" required autofocus></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit" class="btn-send">Log in</button>
+    <p class="auth-switch">New here? <a href="{{ url_for('signup') }}">Create an account</a></p>
+  </form>
+</main>
+{% endblock %}

@@ -1,0 +1,2 @@
+pdfjs-dist 6.5.438 (legacy build), https://www.npmjs.com/package/pdfjs-dist
+The sandbox files that run scripts inside PDFs are left out on purpose.
