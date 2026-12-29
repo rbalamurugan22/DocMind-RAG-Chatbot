@@ -1,13 +1,16 @@
 venv/
 __pycache__/
 *.pyc
+# Keys and other settings of this PC
 .env
-chroma_db/*
-!chroma_db/.gitkeep
-uploads/*
-!uploads/.gitkeep
-# User accounts database (with its -wal and -shm files) and local backups
-docmind.db*
+.env.*
+!.env.example
+# Backups contain users' documents and chats
 backups/
-# Users' original PDFs
+# Downloaded by download_model.py
+model/
+# Data of the local version
+docmind.db*
+chroma_db/
+uploads/
 pdf_files/

@@ -1,0 +1,28 @@
+# Render Blueprint. Values with "sync: false" are asked for in the Render dashboard.
+services:
+  - type: web
+    name: docmind
+    runtime: python
+    plan: free
+    region: singapore
+    branch: cloud-hosting
+    buildCommand: pip install -r requirements.txt && python download_model.py
+    startCommand: python app.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.14.10
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SECRET_KEY
+        generateValue: true
+      - key: CLIENT_IP_HEADER
+        value: CF-Connecting-IP
+      - key: MALLOC_ARENA_MAX # keeps memory use low on Linux
+        value: "2"

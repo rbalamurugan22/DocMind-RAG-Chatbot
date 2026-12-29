@@ -72,14 +72,14 @@ async function refreshDocuments() {
       ? "Could not reach the server. Trying again..."
       : "Could not load the document list.", true);
   }
-  if (activeJobs.size) pollTimer = setTimeout(refreshDocuments, 1000);
+  if (activeJobs.size) pollTimer = setTimeout(refreshDocuments, 2500);
 }
 
 function showJobs(jobs) {
-  // The server forgets unfinished files when it restarts.
+  // Files that were cleared, for example in another tab.
   const known = new Set(jobs.map(j => j.id));
   const lost = [...activeJobs].filter(([id]) => !known.has(id))
-    .map(([, filename]) => ({ filename, state: "error", error: "Indexing was stopped before it finished. Upload it again." }));
+    .map(([, filename]) => ({ filename, state: "error", error: "It was removed before indexing finished." }));
 
   activeJobs.clear();
   jobs.filter(j => j.state !== "ready" && j.state !== "error")
@@ -186,7 +186,7 @@ function describeJob(r) {
   if (r.state === "saving") return `… ${r.filename}: Saving`;
   if (r.status === "duplicate") {
     return r.indexed_as === r.filename
-      ? `✓ ${r.filename}: Ready (already indexed${r.pdf_saved ? "; its pages can be opened now" : ""}).`
+      ? `✓ ${r.filename}: Ready (already indexed).`
       : `✓ ${r.filename}: Ready (same content is already indexed as ${r.indexed_as}).`;
   }
   let text = `✓ ${r.filename}: Ready, ${r.chunks_added} chunks indexed`;

@@ -1,43 +1,24 @@
 """
-Accounts, login sessions and daily limits, stored in one SQLite file.
+Accounts, login sessions and daily limits.
 
-This module does not know about Flask or ChromaDB, so create_admin.py can use it
-without loading the embedding model.
+This module does not know about Flask or the documents, so create_admin.py can use
+it without loading the embedding model.
 """
 
 import hashlib
-import os
+import hmac
 import re
 import secrets
-import sqlite3
+import threading
 import time
-import uuid
-from contextlib import contextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from dotenv import load_dotenv
-from werkzeug.security import check_password_hash, generate_password_hash
+import psycopg
+import werkzeug.security
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ENV_FILE = os.path.join(BASE_DIR, ".env")
-load_dotenv(ENV_FILE)
+from db import db, env, env_int
 
-
-def env(name, default=""):
-    """Read a setting; blank values fall back to the default."""
-    return (os.getenv(name) or "").strip() or default
-
-
-def env_int(name, default):
-    """Read a whole-number setting that must be at least 1."""
-    value = env(name, str(default))
-    if not value.isdecimal() or int(value) < 1:
-        raise SystemExit(f"{name} in .env must be a whole number of 1 or more.")
-    return int(value)
-
-
-DB_PATH = env("DB_PATH", os.path.join(BASE_DIR, "docmind.db"))
 USER_DAILY_QUESTIONS = env_int("USER_DAILY_QUESTIONS", 80)
 APP_DAILY_QUESTIONS = env_int("APP_DAILY_QUESTIONS", 450)
 SESSION_HOURS = env_int("SESSION_HOURS", 12)
@@ -50,88 +31,9 @@ LOCK_SECONDS = 15 * 60
 MIN_PASSWORD, MAX_PASSWORD = 8, 200
 MAX_DAILY_LIMIT = 100_000
 
-# The single-user version kept all documents here. The first admin inherits it.
-LEGACY_COLLECTION = "knowledge_base"
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS users (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,  -- ids are never reused
-    name          TEXT NOT NULL,
-    username      TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
-    role          TEXT NOT NULL CHECK (role IN ('user', 'admin')),
-    status        TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'blocked')),
-    must_change   INTEGER NOT NULL DEFAULT 0,
-    daily_limit   INTEGER,                            -- NULL means the default limit
-    collection    TEXT NOT NULL UNIQUE,               -- this user's ChromaDB collection
-    created_at    REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS user_usage (
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    day     TEXT NOT NULL,
-    count   INTEGER NOT NULL,
-    PRIMARY KEY (user_id, day)
-);
-CREATE TABLE IF NOT EXISTS app_usage (
-    day   TEXT PRIMARY KEY,
-    count INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS login_failures (
-    username     TEXT PRIMARY KEY,
-    count        INTEGER NOT NULL,
-    locked_until REAL NOT NULL,
-    updated_at   REAL NOT NULL
-);
--- Vector data that must still be removed from disk; retried at every start.
-CREATE TABLE IF NOT EXISTS cleanup (
-    kind  TEXT NOT NULL CHECK (kind IN ('collection', 'segment')),
-    value TEXT NOT NULL,
-    PRIMARY KEY (kind, value)
-);
--- Saved original PDFs, see pdf_store.py. "stored" is the path below PDF_DIR.
-CREATE TABLE IF NOT EXISTS pdfs (
-    user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    file_hash TEXT NOT NULL,
-    stored    TEXT NOT NULL UNIQUE,
-    size      INTEGER NOT NULL,
-    PRIMARY KEY (user_id, file_hash)
-);
-CREATE TABLE IF NOT EXISTS pdf_cleanup (
-    stored TEXT PRIMARY KEY
-);
--- Saved chats, see chats.py.
-CREATE TABLE IF NOT EXISTS chats (
-    id         TEXT PRIMARY KEY,                      -- random
-    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    title      TEXT NOT NULL,
-    updated_at REAL NOT NULL                          -- time of the last question
-);
-CREATE INDEX IF NOT EXISTS chats_of_user ON chats (user_id, updated_at, id);
-CREATE TABLE IF NOT EXISTS messages (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id    TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
-    question   TEXT NOT NULL,
-    answer     TEXT NOT NULL,
-    error      TEXT,                                  -- why the answer is missing or incomplete
-    status     TEXT NOT NULL CHECK (status IN ('writing', 'done', 'failed')),
-    created_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS messages_of_chat ON messages (chat_id, id);
-CREATE TABLE IF NOT EXISTS sources (
-    id         INTEGER PRIMARY KEY,
-    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-    file_hash  TEXT NOT NULL,
-    filename   TEXT NOT NULL,
-    page       INTEGER NOT NULL,
-    snippet    TEXT                                   -- NULL after the PDF was removed
-);
-CREATE INDEX IF NOT EXISTS sources_of_message ON sources (message_id);
-"""
+# Attempts from one address, and signups of the whole app, before a pause.
+SIGNUPS_PER_HOUR, APP_SIGNUPS_PER_HOUR = 10, 40
+WRONG_LOGINS_PER_ADDRESS, ADDRESS_SECONDS = 25, 15 * 60
 
 
 class AccountError(Exception):
@@ -147,96 +49,44 @@ class LimitReached(AccountError):
         super().__init__(message, 429)
 
 
-@contextmanager
-def db(write=False):
-    """One transaction. Writers take the lock first, so check-then-update is safe."""
-    con = sqlite3.connect(DB_PATH, timeout=15, isolation_level=None)
-    con.row_factory = sqlite3.Row
-    try:
-        con.execute("PRAGMA foreign_keys = ON")
-        con.execute("PRAGMA secure_delete = ON")
-        con.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-        yield con
-        con.execute("COMMIT")
-    except BaseException:
-        if con.in_transaction:
-            con.execute("ROLLBACK")
-        raise
-    finally:
-        con.close()
+# Each password check needs 32 MB for a moment, so only one runs at a time.
+_hashing = threading.Lock()
 
 
-def back_up_before_upgrade(con):
-    """Copy a database from before saved chats into backups/, once."""
-    tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    if "users" not in tables or "chats" in tables:
-        return
-    folder = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "backups")
-    os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, f"docmind-before-chats-{time.strftime('%Y%m%d-%H%M%S')}.db")
-    backup = sqlite3.connect(path)
-    try:
-        con.backup(backup)
-    finally:
-        backup.close()
-    print(f"The accounts database was backed up to {path}")
+def generate_password_hash(password):
+    with _hashing:
+        return werkzeug.security.generate_password_hash(password)
 
 
-def init_db():
-    con = sqlite3.connect(DB_PATH, timeout=15)
-    try:
-        back_up_before_upgrade(con)
-        con.execute("PRAGMA journal_mode = WAL")
-        con.executescript(SCHEMA)
-    finally:
-        con.close()
+def check_password_hash(password_hash, password):
+    with _hashing:
+        return werkzeug.security.check_password_hash(password_hash, password)
 
 
-init_db()
+def _count_attempt(kind, address, limit, seconds):
+    """Count an attempt. Return False if there were too many."""
+    who = hmac.new(env("SECRET_KEY").encode(), address.encode(), "sha256").hexdigest()[:32]
+    now = time.time()
+    with db() as con:
+        con.execute("DELETE FROM attempts WHERE reset_at < %s", (now,))
+        count = con.execute(
+            "INSERT INTO attempts AS a VALUES (%s, %s, 1, %s)"
+            " ON CONFLICT (kind, who) DO UPDATE SET count = a.count + 1 RETURNING count",
+            (kind, who, now + seconds)).fetchone()["count"]
+    return count <= limit
 
 
-def keep_open():
-    """Keep one connection open while the server runs. Otherwise SQLite merges and
-    deletes its log file after every request, which made each question slower."""
-    global _open_connection
-    _open_connection = sqlite3.connect(DB_PATH, check_same_thread=False)
-    _open_connection.execute("SELECT COUNT(*) FROM users").fetchone()
-
-
-def flush_deleted():
-    """Remove deleted text from SQLite's log file as well. If another request is
-    reading right now, SQLite does it later."""
-    con = sqlite3.connect(DB_PATH, timeout=1)
-    try:
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    except sqlite3.OperationalError:
-        pass
-    finally:
-        con.close()
-
-
-def get_secret_key():
-    """Return SECRET_KEY, creating a random one in .env the first time."""
-    key = env("SECRET_KEY")
-    if key:
-        return key
-    key = secrets.token_hex(32)
-    lines = []
-    if os.path.exists(ENV_FILE):
-        with open(ENV_FILE, encoding="utf-8") as f:
-            lines = [l for l in f.read().splitlines() if not re.match(r"\s*SECRET_KEY\s*=", l)]
-    temp = ENV_FILE + ".tmp"
-    with open(temp, "w", encoding="utf-8") as f:
-        f.write("\n".join([*lines, f"SECRET_KEY={key}"]) + "\n")
-    os.replace(temp, ENV_FILE)
-    return key
+def _forgive_attempt(kind, address):
+    who = hmac.new(env("SECRET_KEY").encode(), address.encode(), "sha256").hexdigest()[:32]
+    with db() as con:
+        con.execute("UPDATE attempts SET count = count - 1 WHERE kind = %s AND who = %s", (kind, who))
 
 
 # ---------------------------------------------------------------------------
 # Creating accounts and passwords
 # ---------------------------------------------------------------------------
 def clean_username(username):
-    return username.strip().lower()
+    return username.replace("\0", "").strip().lower()
 
 
 def check_new_password(password, confirm):
@@ -249,7 +99,7 @@ def check_new_password(password, confirm):
 
 
 def _create_user(name, username, password, confirm, admin):
-    name, username = " ".join(name.split()), clean_username(username)
+    name, username = " ".join(name.replace("\0", "").split()), clean_username(username)
     if not 1 <= len(name) <= 60:
         raise AccountError("Name is required (max 60 characters).")
     if not re.fullmatch(r"[a-z0-9_.-]{3,30}", username):
@@ -257,24 +107,23 @@ def _create_user(name, username, password, confirm, admin):
     check_new_password(password, confirm)
     password_hash = generate_password_hash(password)
 
-    with db(write=True) as con:
-        # Random names, so a new account can never open an old collection.
-        collection = f"kb_{uuid.uuid4().hex}"
-        if admin and not con.execute("SELECT 1 FROM users WHERE role = 'admin'").fetchone():
-            collection = LEGACY_COLLECTION
-        try:
+    try:
+        with db() as con:
             con.execute(
-                "INSERT INTO users (name, username, password_hash, role, status, collection, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO users (name, username, password_hash, role, status, created_at)"
+                " VALUES (%s, %s, %s, %s, %s, %s)",
                 (name, username, password_hash, "admin" if admin else "user",
-                 "approved" if admin else "pending", collection, time.time()),
-            )
-        except sqlite3.IntegrityError:
-            raise AccountError("This username is already taken.", 409) from None
+                 "approved" if admin else "pending", time.time()))
+    except psycopg.errors.UniqueViolation:
+        raise AccountError("This username is already taken.", 409) from None
 
 
-def signup(name, username, password, confirm):
+def signup(name, username, password, confirm, address):
     """Create a pending normal user. There is no way to ask for another role."""
+    if not _count_attempt("signup", address, SIGNUPS_PER_HOUR, 3600):
+        raise AccountError("Too many signups from this network. Try again in an hour.", 429)
+    if not _count_attempt("signup", "whole app", APP_SIGNUPS_PER_HOUR, 3600):
+        raise AccountError("Too many signups right now. Try again in an hour.", 429)
     _create_user(name, username, password, confirm, admin=False)
 
 
@@ -287,7 +136,8 @@ def create_admin(username, password, confirm):
 # Login and sessions
 # ---------------------------------------------------------------------------
 # Checked for unknown usernames, so they take as long as a wrong password.
-_DUMMY_HASH = generate_password_hash(secrets.token_hex(16))
+# Made once with the same settings as real ones; nobody knows its password.
+_DUMMY_HASH = "scrypt:32768:8:1$" + secrets.token_hex(8) + "$" + secrets.token_hex(64)
 
 STATUS_MESSAGES = {
     "pending": "Your account is waiting for admin approval.",
@@ -296,26 +146,29 @@ STATUS_MESSAGES = {
 }
 
 
-def check_login(username, password):
+def check_login(username, password, address):
     """Return the user, or raise AccountError."""
     username, now = clean_username(username)[:100], time.time()
     password = password[:MAX_PASSWORD + 1]
+    if not _count_attempt("login", address, WRONG_LOGINS_PER_ADDRESS, ADDRESS_SECONDS):
+        raise AccountError("Too many wrong logins from this network. Try again in 15 minutes.", 429)
 
     # Count the attempt before checking it. Otherwise many requests sent at the
     # same time could all be checked before the lock starts.
-    with db(write=True) as con:
-        con.execute("DELETE FROM login_failures WHERE updated_at < ?", (now - 86400,))
-        row = con.execute("SELECT * FROM login_failures WHERE username = ?", (username,)).fetchone()
+    with db(write=True, lock=f"login:{username}") as con:
+        con.execute("DELETE FROM login_failures WHERE updated_at < %s", (now - 86400,))
+        row = con.execute("SELECT * FROM login_failures WHERE username = %s", (username,)).fetchone()
         if row and row["locked_until"] > now:
             minutes = int((row["locked_until"] - now) // 60) + 1
             raise AccountError(f"Too many wrong passwords. Try again in {minutes} minute(s).", 429)
         count = 1 if row is None or row["locked_until"] else row["count"] + 1
         locked = count >= MAX_WRONG_PASSWORDS
         con.execute(
-            "INSERT OR REPLACE INTO login_failures VALUES (?, ?, ?, ?)",
+            "INSERT INTO login_failures VALUES (%s, %s, %s, %s) ON CONFLICT (username) DO UPDATE"
+            " SET count = excluded.count, locked_until = excluded.locked_until, updated_at = excluded.updated_at",
             (username, count, now + LOCK_SECONDS if locked else 0, now),
         )
-        user = con.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        user = con.execute("SELECT * FROM users WHERE username = %s", (username,)).fetchone()
 
     if not check_password_hash(user["password_hash"] if user else _DUMMY_HASH, password) or not user:
         if locked:
@@ -323,7 +176,8 @@ def check_login(username, password):
         raise AccountError("Wrong username or password.", 401)
 
     with db(write=True) as con:
-        con.execute("DELETE FROM login_failures WHERE username = ?", (username,))
+        con.execute("DELETE FROM login_failures WHERE username = %s", (username,))
+    _forgive_attempt("login", address)  # only wrong logins count
     if user["status"] != "approved":
         raise AccountError(STATUS_MESSAGES[user["status"]], 403)
     return dict(user)
@@ -337,11 +191,11 @@ def create_session(user):
     """Return a new session token. Only its hash is stored."""
     token, now = secrets.token_urlsafe(32), time.time()
     with db(write=True) as con:
-        con.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+        con.execute("DELETE FROM sessions WHERE expires_at < %s", (now,))
         # The account may have been blocked or reset since the password check.
         added = con.execute(
-            "INSERT INTO sessions SELECT ?, id, ? FROM users"
-            " WHERE id = ? AND status = 'approved' AND password_hash = ?",
+            "INSERT INTO sessions SELECT %s, id, %s::double precision FROM users"
+            " WHERE id = %s AND status = 'approved' AND password_hash = %s FOR SHARE",
             (_hash_token(token), now + SESSION_HOURS * 3600, user["id"], user["password_hash"]),
         ).rowcount
     if not added:
@@ -354,7 +208,7 @@ def session_user(token):
     with db() as con:
         row = con.execute(
             "SELECT users.* FROM sessions JOIN users ON users.id = sessions.user_id"
-            " WHERE token_hash = ? AND expires_at > ? AND status = 'approved'",
+            " WHERE token_hash = %s AND expires_at > %s AND status = 'approved'",
             (_hash_token(token), time.time()),
         ).fetchone()
     return dict(row) if row else None
@@ -362,18 +216,18 @@ def session_user(token):
 
 def end_session(token):
     with db(write=True) as con:
-        con.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash_token(token),))
+        con.execute("DELETE FROM sessions WHERE token_hash = %s", (_hash_token(token),))
 
 
 def is_active(user_id):
     with db() as con:
         return bool(con.execute(
-            "SELECT 1 FROM users WHERE id = ? AND status = 'approved'", (user_id,)).fetchone())
+            "SELECT 1 FROM users WHERE id = %s AND status = 'approved'", (user_id,)).fetchone())
 
 
 def user_exists(user_id):
     with db() as con:
-        return bool(con.execute("SELECT 1 FROM users WHERE id = ?", (user_id,)).fetchone())
+        return bool(con.execute("SELECT 1 FROM users WHERE id = %s", (user_id,)).fetchone())
 
 
 def change_password(user, current, new, confirm):
@@ -386,20 +240,21 @@ def change_password(user, current, new, confirm):
     new_hash = generate_password_hash(new)
     with db(write=True) as con:
         changed = con.execute(
-            "UPDATE users SET password_hash = ?, must_change = 0 WHERE id = ? AND password_hash = ?",
+            "UPDATE users SET password_hash = %s, must_change = FALSE WHERE id = %s AND password_hash = %s",
             (new_hash, user["id"], user["password_hash"]),
         ).rowcount
         if not changed:
             raise AccountError("Your account was changed. Log in again.", 401)
-        con.execute("DELETE FROM sessions WHERE user_id = ?", (user["id"],))
-    return {**user, "password_hash": new_hash, "must_change": 0}
+        con.execute("DELETE FROM sessions WHERE user_id = %s", (user["id"],))
+    return {**user, "password_hash": new_hash, "must_change": False}
 
 
 # ---------------------------------------------------------------------------
 # Admin actions
 # ---------------------------------------------------------------------------
 def _get(con, user_id):
-    user = con.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    user_id = min(user_id, 2 ** 62)  # larger numbers are not valid ids
+    user = con.execute("SELECT * FROM users WHERE id = %s", (user_id,)).fetchone()
     if not user:
         raise AccountError("This user does not exist.", 404)
     return user
@@ -407,7 +262,7 @@ def _get(con, user_id):
 
 def _protect_last_admin(con, user):
     others = con.execute(
-        "SELECT 1 FROM users WHERE role = 'admin' AND status = 'approved' AND id != ?", (user["id"],)
+        "SELECT 1 FROM users WHERE role = 'admin' AND status = 'approved' AND id != %s", (user["id"],)
     ).fetchone()
     if user["role"] == "admin" and not others:
         raise AccountError("The last admin cannot be blocked or deleted.", 409)
@@ -424,15 +279,15 @@ STATUS_ACTIONS = {
 
 def set_status(user_id, action):
     allowed, status = STATUS_ACTIONS[action]
-    with db(write=True) as con:
+    with db(write=True, lock="admins") as con:
         user = _get(con, user_id)
         if user["status"] not in allowed:
             raise AccountError(f"Cannot {action} a user who is {user['status']}.", 409)
         if action == "block":
             _protect_last_admin(con, user)
-        con.execute("UPDATE users SET status = ? WHERE id = ?", (status, user_id))
+        con.execute("UPDATE users SET status = %s WHERE id = %s", (status, user_id))
         if status != "approved":
-            con.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            con.execute("DELETE FROM sessions WHERE user_id = %s", (user_id,))
     return user["username"]
 
 
@@ -444,9 +299,9 @@ def reset_password(user_id):
     with db(write=True) as con:
         user = _get(con, user_id)
         con.execute(
-            "UPDATE users SET password_hash = ?, must_change = 1 WHERE id = ?", (password_hash, user_id))
-        con.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-        con.execute("DELETE FROM login_failures WHERE username = ?", (user["username"],))
+            "UPDATE users SET password_hash = %s, must_change = TRUE WHERE id = %s", (password_hash, user_id))
+        con.execute("DELETE FROM sessions WHERE user_id = %s", (user_id,))
+        con.execute("DELETE FROM login_failures WHERE username = %s", (user["username"],))
     return user["username"], password
 
 
@@ -458,45 +313,28 @@ def set_daily_limit(user_id, value):
     with db(write=True) as con:
         user = _get(con, user_id)
         con.execute(
-            "UPDATE users SET daily_limit = ? WHERE id = ?", (int(value) if value else None, user_id))
+            "UPDATE users SET daily_limit = %s WHERE id = %s", (int(value) if value else None, user_id))
     return user["username"]
 
 
 def delete_user(user_id):
-    """Delete the account and return it. Its documents are listed for cleanup."""
-    with db(write=True) as con:
+    """Delete the account with everything that belongs to it: sessions, usage, chats,
+    documents and queued files. Its PDFs are listed for deletion by the database."""
+    with db(write=True, lock="admins") as con:
         user = _get(con, user_id)
         _protect_last_admin(con, user)
-        con.execute("INSERT OR IGNORE INTO cleanup VALUES ('collection', ?)", (user["collection"],))
-        con.execute("DELETE FROM login_failures WHERE username = ?", (user["username"],))
-        pdfs = [r["stored"] for r in con.execute("SELECT stored FROM pdfs WHERE user_id = ?", (user_id,))]
-        con.executemany("INSERT OR IGNORE INTO pdf_cleanup VALUES (?)", [(p,) for p in pdfs])
-        con.execute("DELETE FROM users WHERE id = ?", (user_id,))  # sessions, usage, pdfs and chats cascade
-    flush_deleted()
-    return {**user, "pdfs": pdfs}
-
-
-def add_cleanup(kind, values):
-    with db(write=True) as con:
-        con.executemany("INSERT OR IGNORE INTO cleanup VALUES (?, ?)", [(kind, v) for v in values])
-
-
-def list_cleanup(kind):
-    with db() as con:
-        return [r["value"] for r in con.execute("SELECT value FROM cleanup WHERE kind = ?", (kind,))]
-
-
-def finish_cleanup(kind, value):
-    with db(write=True) as con:
-        con.execute("DELETE FROM cleanup WHERE kind = ? AND value = ?", (kind, value))
+        con.execute("DELETE FROM login_failures WHERE username = %s", (user["username"],))
+        con.execute("DELETE FROM users WHERE id = %s", (user_id,))
+    return user
 
 
 def list_users():
     """All users with today's question count, waiting ones first."""
     with db() as con:
         rows = con.execute(
-            "SELECT users.*, COALESCE(count, 0) AS used FROM users"
-            " LEFT JOIN user_usage ON user_id = id AND day = ?"
+            "SELECT users.*, COALESCE(count, 0) AS used,"
+            " (SELECT COUNT(*) FROM files WHERE files.user_id = users.id AND active) AS pdfs FROM users"
+            " LEFT JOIN user_usage ON user_id = id AND day = %s"
             " ORDER BY status != 'pending', role != 'admin', username",
             (user_day(),),
         ).fetchall()
@@ -547,41 +385,40 @@ def reserve_question(user_id):
     together cannot pass the limit. Call refund_question if the LLM call fails.
     """
     days = user_day(), app_day()
-    with db(write=True) as con:
+    with db(write=True, lock="usage") as con:
         user = con.execute(
-            "SELECT * FROM users WHERE id = ? AND status = 'approved'", (user_id,)).fetchone()
+            "SELECT * FROM users WHERE id = %s AND status = 'approved'", (user_id,)).fetchone()
         if not user:
             raise AccountError("Log in again.", 401)
-        if _count(con, "user_usage", "user_id = ? AND day = ?", (user_id, days[0])) >= _limit(user):
+        if _count(con, "user_usage", "user_id = %s AND day = %s", (user_id, days[0])) >= _limit(user):
             raise LimitReached(USER_LIMIT_MESSAGE)
-        if _count(con, "app_usage", "day = ?", (days[1],)) >= APP_DAILY_QUESTIONS:
+        if _count(con, "app_usage", "day = %s", (days[1],)) >= APP_DAILY_QUESTIONS:
             raise LimitReached(app_limit_message())
         con.execute(
-            "INSERT INTO user_usage VALUES (?, ?, 1)"
-            " ON CONFLICT (user_id, day) DO UPDATE SET count = count + 1", (user_id, days[0]))
+            "INSERT INTO user_usage AS u VALUES (%s, %s, 1)"
+            " ON CONFLICT (user_id, day) DO UPDATE SET count = u.count + 1", (user_id, days[0]))
         con.execute(
-            "INSERT INTO app_usage VALUES (?, 1)"
-            " ON CONFLICT (day) DO UPDATE SET count = count + 1", (days[1],))
+            "INSERT INTO app_usage AS a VALUES (%s, 1)"
+            " ON CONFLICT (day) DO UPDATE SET count = a.count + 1", (days[1],))
     return days
 
 
 def refund_question(user_id, days):
-    with db(write=True) as con:
+    with db(write=True, lock="usage") as con:
         con.execute(
-            "UPDATE user_usage SET count = count - 1 WHERE user_id = ? AND day = ? AND count > 0",
+            "UPDATE user_usage SET count = count - 1 WHERE user_id = %s AND day = %s AND count > 0",
             (user_id, days[0]))
-        con.execute("UPDATE app_usage SET count = count - 1 WHERE day = ? AND count > 0", (days[1],))
+        con.execute("UPDATE app_usage SET count = count - 1 WHERE day = %s AND count > 0", (days[1],))
 
 
 def usage(user_id):
     with db() as con:
-        user = con.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        if not user:
-            return {"used": 0, "limit": 0}
-        used = _count(con, "user_usage", "user_id = ? AND day = ?", (user_id, user_day()))
-        return {"used": used, "limit": _limit(user)}
+        user = con.execute(
+            "SELECT daily_limit, COALESCE(count, 0) AS used FROM users"
+            " LEFT JOIN user_usage ON user_id = id AND day = %s WHERE id = %s", (user_day(), user_id)).fetchone()
+    return {"used": user["used"], "limit": _limit(user)} if user else {"used": 0, "limit": 0}
 
 
 def app_usage():
     with db() as con:
-        return {"used": _count(con, "app_usage", "day = ?", (app_day(),)), "limit": APP_DAILY_QUESTIONS}
+        return {"used": _count(con, "app_usage", "day = %s", (app_day(),)), "limit": APP_DAILY_QUESTIONS}

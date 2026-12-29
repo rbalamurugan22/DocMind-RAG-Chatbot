@@ -9,7 +9,8 @@
 
 {% macro privacy() %}
 <p class="privacy">
-{%- if provider == "Gemini" -%}
+Your account, PDFs and chats are stored in the cloud on Supabase.
+{% if provider == "Gemini" -%}
 Questions and matching PDF text are sent to Google Gemini. On the free plan Google may use them to improve its products. Do not upload confidential files.
 {%- else -%}
 Questions and matching PDF text are sent to {{ provider }}. Do not upload confidential files.

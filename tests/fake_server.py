@@ -1,23 +1,28 @@
 """Runs the real app with a fake LLM, so tests never use the Gemini quota.
 
-Started by test_app.py, which sets DB_PATH, CHROMA_DIR and PDF_DIR to a temporary folder.
+Started by common.py, which sets a new schema and bucket in the test project.
 """
 
 import json
 import os
 import re
+import signal
 import sys
+import threading
 import time
 
-if not all(os.getenv(n) for n in ("DB_PATH", "CHROMA_DIR", "PDF_DIR", "TEST_LOG")):
+TEST_DIR = os.getenv("TEST_DIR")
+if not (TEST_DIR and os.getenv("DB_SCHEMA", "").startswith("test_") and os.getenv("STORAGE_BUCKET", "").startswith("test-")):
     sys.exit("Run test_app.py instead. This file must not use the real database.")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import app  # noqa: E402
+import documents  # noqa: E402
+import storage  # noqa: E402
 
 
 def log(**event):
-    with open(os.environ["TEST_LOG"], "a", encoding="utf-8") as f:
+    with open(os.path.join(TEST_DIR, "log.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(event) + "\n")
 
 
@@ -90,21 +95,73 @@ class FakeClient:
             log(event="warm", model=model)
 
 
-real_ingest = app.ingest_pdf
+def wanted(name):
+    """The tests switch things on by creating a file."""
+    return os.path.exists(os.path.join(TEST_DIR, name))
 
 
-def slow_ingest(kb, data, job):
-    log(event="ingest", filename=job["filename"])
-    if job["filename"].startswith("slow"):
-        time.sleep(1)
-    return real_ingest(kb, data, job)
+def wait_while_held():
+    while wanted("hold"):
+        time.sleep(0.05)
 
 
+def patch(module, name):
+    def decorate(replacement):
+        real = getattr(module, name)
+        setattr(module, name, lambda *a, **kw: replacement(real, *a, **kw))
+    return decorate
+
+
+@patch(documents, "_index")
+def index(real, file):
+    log(event="ingest", filename=file["filename"])
+    if file["filename"].startswith("slow"):
+        wait_while_held()
+    return real(file)
+
+
+@patch(documents, "_read_page")
+def read_page(real, reader, number):
+    log(event="page", number=number)
+    text = real(reader, number)
+    if "HOLDPAGE" in text:
+        wait_while_held()
+    return text
+
+
+@patch(storage, "_call")
+def call(real, method, path, **kw):
+    if "/object/" in path and wanted("no_storage"):
+        raise storage.StorageError("test")
+    if b"HOLDUPLOAD" in (kw.get("content") or b""):
+        wait_while_held()
+    return real(method, path, **kw)
+
+
+@patch(storage, "load")
+def load(real, stored):
+    if wanted("fail_load"):
+        raise storage.StorageError("test")
+    return real(stored)
+
+
+@patch(storage, "open_stream")
+def open_stream(real, *args):
+    if wanted("no_storage"):
+        raise storage.StorageError("test")
+    return real(*args)
+
+
+def stop_on_request():
+    while not wanted("stop"):
+        time.sleep(0.2)
+    signal.raise_signal(signal.SIGTERM)
+
+
+threading.Thread(target=stop_on_request, daemon=True).start()
 app.LLM_PROVIDER = "gemini"
 app.GEMINI_API_KEY = "fake"
 app.RATE_LIMIT_WAITS = (0.1, 0.1)
 app.call_gemini = fake_gemini
 app.gemini_client = FakeClient
-log(event="vector_cache", size=app.chroma_client._server.hnsw_cache_size)
-app.ingest_pdf = slow_ingest
 app.main()
